@@ -1,0 +1,213 @@
+import csv
+import os
+import time
+from datetime import datetime
+from shutil import copyfile
+
+import torch
+from torch import nn
+from torch.optim.lr_scheduler import LambdaLR
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+from sklearn.metrics import precision_score, recall_score, f1_score
+
+from data_utils.viocd import UIT_ViOCD, Vocab, collate_fn
+from modules.classification import TransformerModel
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+scorers = {
+    "f1": f1_score,
+    "precision": precision_score,
+    "recall": recall_score
+}
+
+
+def train(epoch: int, model: nn.Module, dataloader: DataLoader, optim: torch.optim.Optimizer, scheduler: LambdaLR):
+    model.train()
+
+    running_loss = .0
+    with tqdm(desc='Epoch %d - Training' % epoch, unit='it', total=len(dataloader)) as pbar:
+        for it, items in enumerate(dataloader):
+            input_ids = items["input_ids"].to(device)
+            labels = items["label"].to(device)
+
+            _, loss = model(input_ids, labels)
+
+            optim.zero_grad()
+            loss.backward()
+            optim.step()
+            scheduler.step()
+            running_loss += loss.item()
+
+            pbar.set_postfix(loss=running_loss / (it + 1))
+            pbar.update()
+
+    return running_loss / len(dataloader)
+
+
+def compute_scores(predictions: list, labels: list) -> dict:
+    return {
+        name: float(scorer(labels, predictions, average="macro", zero_division=0))
+        for name, scorer in scorers.items()
+    }
+
+
+def evaluate_metrics(epoch: int, model: nn.Module, dataloader: DataLoader) -> dict:
+    model.eval()
+    all_labels = []
+    all_predictions = []
+    with tqdm(desc='Epoch %d - Evaluating' % epoch, unit='it', total=len(dataloader)) as pbar:
+        for items in dataloader:
+            input_ids = items["input_ids"].to(device)
+            labels = items["label"].to(device)
+            with torch.no_grad():
+                logits, _ = model(input_ids, labels)
+
+            predictions = logits.argmax(dim=-1)
+            all_labels.extend(labels.cpu().tolist())
+            all_predictions.extend(predictions.cpu().tolist())
+
+            pbar.update()
+
+    return compute_scores(all_predictions, all_labels)
+
+
+def save_checkpoint(dict_to_save: dict, checkpoint_path: str):
+    os.makedirs(checkpoint_path, exist_ok=True)
+    torch.save(dict_to_save, os.path.join(checkpoint_path, "last_model.pth"))
+
+
+###
+def log_to_csv(log_path: str, row: dict):
+    write_header = not os.path.isfile(log_path)
+    with open(log_path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row.keys()))
+        if write_header:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def main(
+        d_model: int,
+        layer_dim: int,
+        head: int,
+        d_ff: int,
+        dropout: float,
+        path: str,
+        train_path: str,
+        dev_path: str,
+        test_path: str,
+        learning_rate: float,
+        checkpoint_path: str = "checkpoints",
+        batch_size: int = 16,
+        allowed_patience: int = 10,
+        max_epochs: int = 100):
+
+    vocab = Vocab(path)
+
+    train_dataset = UIT_ViOCD(train_path, vocab)
+    dev_dataset = UIT_ViOCD(dev_path, vocab)
+    test_dataset = UIT_ViOCD(test_path, vocab)
+
+    train_dataloader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=2, collate_fn=collate_fn)
+    dev_dataloader = DataLoader(dev_dataset, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collate_fn)
+    test_dataloader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collate_fn)
+
+    def lambda_lr(step):
+        warm_up = 1000
+        step += 1
+        return (d_model ** -.5) * min(step ** -.5, step * warm_up ** -1.5)
+
+    epoch = 0
+    score_name = "f1"
+    best_score = -1  
+    patience = 0
+
+    model = TransformerModel(d_model, head, layer_dim, d_ff, dropout, vocab).to(device)
+    optim = torch.optim.Adam(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9)
+    scheduler = LambdaLR(optim, lambda_lr)
+
+    os.makedirs(checkpoint_path, exist_ok=True)
+    log_path = os.path.join(checkpoint_path, f"log_{datetime.now():%Y%m%d_%H%M%S}.csv")
+    print(f"Logging results to {log_path}")
+
+    while epoch < max_epochs:
+        start_time = time.time()
+        lr = scheduler.get_last_lr()[0]
+        train_loss = train(epoch, model, train_dataloader, optim, scheduler)
+        scores = evaluate_metrics(epoch, model, dev_dataloader)
+        print(f"Dev scores: {scores}")
+        score = scores[score_name]
+
+        is_the_best_model = False
+        if score > best_score:
+            best_score = score
+            patience = 0
+            is_the_best_model = True
+        else:
+            patience += 1
+
+        log_to_csv(log_path, {
+            "split": "dev",
+            "epoch": epoch,
+            "train_loss": round(train_loss, 6),
+            "lr": lr,
+            **{name: round(value, 6) for name, value in scores.items()},
+            "best_score": round(best_score, 6),
+            "is_best": is_the_best_model,
+            "patience": patience,
+            "epoch_time_sec": round(time.time() - start_time, 1),
+        })
+
+        save_checkpoint({
+            "epoch": epoch,
+            "best_score": best_score,
+            "patience": patience,
+            "state_dict": model.state_dict(),
+            "optimizer": optim.state_dict(),
+            "scheduler": scheduler.state_dict()
+        }, checkpoint_path)
+
+        if is_the_best_model:
+            copyfile(
+                os.path.join(checkpoint_path, "last_model.pth"),
+                os.path.join(checkpoint_path, "best_model.pth")
+            )
+
+        if patience == allowed_patience:
+            break
+
+        epoch += 1
+
+    best = torch.load(os.path.join(checkpoint_path, "best_model.pth"), map_location=device)
+    model.load_state_dict(best["state_dict"])
+    scores = evaluate_metrics(best["epoch"], model, test_dataloader)
+    print(f"Test scores: {scores}")
+
+    log_to_csv(log_path, {
+        "split": "test",
+        "epoch": best["epoch"],
+        "train_loss": "",
+        "lr": "",
+        **{name: round(value, 6) for name, value in scores.items()},
+        "best_score": round(best["best_score"], 6),
+        "is_best": True,
+        "patience": "",
+        "epoch_time_sec": "",
+    })
+
+
+if __name__ == "__main__":
+    main(
+        d_model=512,
+        head=8,
+        layer_dim=3,
+        d_ff=2048,
+        dropout=0.1,
+        learning_rate=0.1,
+        path="data/UIT-ViOCD",
+        train_path="data/UIT-ViOCD/train.json",
+        dev_path="data/UIT-ViOCD/dev.json",
+        test_path="data/UIT-ViOCD/test.json",
+        checkpoint_path="checkpoints/viocd"
+    )
